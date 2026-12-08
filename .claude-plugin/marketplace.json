@@ -1,0 +1,5 @@
+{
+  "name": "files-changed",
+  "owner": { "name": "trevoen" },
+  "plugins": [{ "name": "files-changed", "source": "./" }]
+}

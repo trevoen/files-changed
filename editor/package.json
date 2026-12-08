@@ -1,0 +1,30 @@
+{
+  "name": "files-changed-editor",
+  "displayName": "Files Changed — editor view",
+  "description": "Highlights the lines Claude Code changed and offers Keep / Undo per hunk, fed by the files-changed Claude Code plugin.",
+  "version": "0.2.1",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "filesChanged.nextHunk",
+        "title": "Files Changed: Go to Next Change"
+      },
+      {
+        "command": "filesChanged.previousHunk",
+        "title": "Files Changed: Go to Previous Change"
+      }
+    ]
+  }
+}

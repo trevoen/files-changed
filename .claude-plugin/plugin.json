@@ -1,0 +1,7 @@
+{
+  "name": "files-changed",
+  "version": "0.1.0",
+  "description": "Band above the prompt listing files Claude changed this session, with lines added and removed",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
