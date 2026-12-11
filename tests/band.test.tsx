@@ -37,16 +37,26 @@ function touch(path: string, text: string) {
   mtime.set(path, ++tick)
 }
 
-function fakeEngine(on: Parameters<TestBody>[1], disk: Disk) {
+// Answers a `git` command line with its output, or null for a failing command.
+type GitAnswer = (argv: readonly string[]) => string | null
+
+function fakeEngine(on: Parameters<TestBody>[1], disk: Disk, gitAnswer?: GitAnswer) {
   currentDisk = disk
   const writes: { path: string; text: string }[] = []
   const removed: string[] = []
   const ran: (readonly string[])[] = []
   on('process.run', (_, e) => {
     ran.push(e.argv)
+    const out = e.argv[0] === 'git' && gitAnswer ? gitAnswer(e.argv) : ''
 
     return {
-      value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+      value: {
+        exitCode: out === null ? 1 : 0,
+        stdout: out ?? '',
+        stderr: '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
     }
   })
   on('session.cwd', () => ({ value: 'D:/work' }))
@@ -326,6 +336,113 @@ test('a resumed conversation gets its band back from the folder it used', async 
 })
 
 type BandShape = { files?: Record<string, { orig: string | null }> }
+
+test('inside a repository the band lists git status, not files elsewhere', async ($, on) => {
+  const clock = mock.clock(on)
+  const disk: Disk = new Map()
+  const ROOT = 'D:/work/repo'
+  const ROW = 'D:\\work\\repo\\x.py'
+  const MEMORY = 'C:/Users/u/.claude/memory/note.md'
+  const IGNORED = 'D:/work/repo/out/report.md'
+  const { ran } = fakeEngine(on, disk, argv => {
+    const [cmd, arg] = argv.slice(3)
+    if (cmd === 'rev-parse') return arg === '--show-toplevel' ? `${ROOT}\n` : 'c0ffee\n'
+    if (cmd === 'diff') return disk.get(FILE) === BEFORE ? '' : 'x.py\0'
+    if (cmd === 'ls-files') return 'novo.py\0'
+    if (cmd === 'show') return arg === 'HEAD:x.py' ? BEFORE : null
+    if (cmd === 'restore') touch(FILE, BEFORE)
+
+    return ''
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'Write') {
+      const before = disk.get(norm(e.file_path)) ?? null
+      touch(norm(e.file_path), e.content)
+
+      return {
+        result: {
+          type: before === null ? 'create' : 'update',
+          filePath: e.file_path,
+          content: e.content,
+          originalFile: before,
+          structuredPatch: [],
+        },
+      }
+    }
+    if (e.tool !== 'Edit') return { result: {} }
+    const before = disk.get(norm(e.file_path)) ?? ''
+    touch(norm(e.file_path), before.replace(e.old_string, e.new_string))
+
+    return {
+      result: {
+        filePath: e.file_path,
+        oldString: e.old_string,
+        newString: e.new_string,
+        originalFile: before,
+        structuredPatch: [],
+        userModified: false,
+        replaceAll: false,
+      },
+    }
+  })
+
+  // The person's own change, made before the conversation.
+  touch(FILE, AFTER_FIRST)
+  await $.session.start({ cwd: 'D:/work', surface: 'vscode', isInteractive: true })
+  await $.tool.call({ tool: 'Write', file_path: MEMORY, content: 'nota\n' })
+  await $.tool.call({ tool: 'Write', file_path: NEW_FILE, content: 'x\ny\n' })
+  await $.tool.call({ tool: 'Write', file_path: IGNORED, content: 'r\n' })
+  await clock.advance(1000)
+
+  let ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  expect((await ui.find({ type: 'Text', text: /changed/ }))?.text).toBe('2 files changed')
+  expect(await ui.find({ type: 'Markdown', key: `open:${ROW}` })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', key: `open:${NEW_FILE}` })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', key: `open:${MEMORY}` })).toBeUndefined()
+  expect(await ui.find({ type: 'Markdown', key: `open:${IGNORED}` })).toBeUndefined()
+  await ui.unmount()
+
+  // Claude edits the row from git: the count stays against the commit
+  // (+2 -1 for x.py, beside +2 for the new file).
+  await $.tool.call({ tool: 'Edit', file_path: ROW, old_string: 'd\r\n', new_string: 'd\r\ne\r\n' })
+  ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  expect((await ui.find({ type: 'Text', text: /^\+/ }))?.text).toBe('+4')
+  expect((await ui.find({ type: 'Text', text: /^-/ }))?.text).toBe('-1')
+
+  // The header's Undo takes back Claude's changes alone: the person's own `B` stays.
+  await ui.press({ key: 'undo-all' })
+  expect(disk.get(FILE)).toBe(AFTER_FIRST)
+  expect(disk.has(NEW_FILE)).toBe(false)
+  expect(disk.has(MEMORY)).toBe(true)
+  await ui.unmount()
+  await clock.advance(1000)
+  await clock.advance(1000)
+  ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  expect((await ui.find({ type: 'Text', text: /changed/ }))?.text).toBe('1 file changed')
+  expect(await ui.find({ type: 'Button', key: 'undo-all' })).toBeUndefined()
+
+  // A kept row stays off until the file changes again.
+  await ui.press({ key: `keep:${ROW}` })
+  await ui.unmount()
+  await clock.advance(1000)
+  await clock.advance(1000)
+  ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  expect(await ui.find({ type: 'Button', key: 'toggle' })).toBeUndefined()
+  await ui.unmount()
+  touch(FILE, AFTER_SECOND)
+  await clock.advance(1000)
+  await clock.advance(1000)
+  ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  expect(await ui.find({ type: 'Markdown', key: `open:${ROW}` })).toBeDefined()
+
+  // The row's own Undo puts the file back to the last commit.
+  await ui.press({ key: `undo:${ROW}` })
+  expect(ran.some(argv => argv.includes('restore') && argv[argv.length - 1] === 'x.py')).toBe(true)
+  expect(disk.get(FILE)).toBe(BEFORE)
+  expect(await ui.find({ type: 'Button', key: 'toggle' })).toBeUndefined()
+  await ui.unmount()
+})
 
 test('with the editor extension installed, a click opens the inline diff at the change', async ($, on) => {
   const disk: Disk = new Map()

@@ -1,7 +1,7 @@
 {
   "name": "files-changed",
-  "version": "0.1.0",
-  "description": "Band above the prompt listing files Claude changed this session, with lines added and removed",
+  "version": "0.2.0",
+  "description": "Band above the prompt listing the files changed in the repository (as git status does), with lines added and removed and Keep / Undo",
   "license": "MIT",
   "types": "./types/index.d.ts"
 }

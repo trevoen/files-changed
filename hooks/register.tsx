@@ -1,12 +1,13 @@
 import type { Register } from 'claude-code'
 
-import type { Changes, FileChange } from '../types'
+import type { Changes, FileChange, Kept } from '../types'
 
 // Baselines are raw bytes in base64 (the earlier text-baseline value lived
 // under another key, so it is never read as base64).
 const changes = { plugin: 'files-changed', key: 'tracked' } as const
 const isOpen = { plugin: 'files-changed', key: 'isOpen' } as const
 const saved = { plugin: 'files-changed', key: 'saved' } as const
+const keptGit = { plugin: 'files-changed', key: 'keptGit' } as const
 
 // Above this edit distance the exact diff is skipped and per-edit counts are used.
 const MAX_EDIT_DISTANCE = 20000
@@ -166,7 +167,9 @@ const KEEP_MS = 14 * 24 * 60 * 60 * 1000
 const BAND_FILE = 'band.json'
 type BandFile = {
   version: 1
+  // Claude's own changes, each with the file holding where Claude started.
   files: Record<string, { orig: string | null; isNew: boolean; added: number; removed: number }>
+  kept?: Kept
 }
 
 function sessionsRoot(home: string): string {
@@ -328,25 +331,91 @@ function codeArgv(args: string[], onWindows: boolean): string[] {
 // The companion extension from 0.2.0 on, which answers the inline-diff link.
 const EDITOR_EXTENSION = /^local\.files-changed-editor-(?:0\.(?:[2-9]|\d{2,})|[1-9]\d*)\.\d+/
 
-// base64url carries only [A-Za-z0-9_-], so cmd.exe passes the link through untouched.
-function toBase64Url(text: string): string {
+function toBase64(text: string): string {
   let bin = ''
   for (const byte of new TextEncoder().encode(text)) bin += String.fromCharCode(byte)
 
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return btoa(bin)
+}
+
+// base64url carries only [A-Za-z0-9_-], so cmd.exe passes the link through untouched.
+function toBase64Url(text: string): string {
+  return toBase64(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+// How often, in sync ticks, the repository's git status is read again.
+const GIT_EVERY = 2
+
+function sameFile(a: string, b: string): boolean {
+  return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
+}
+
+// The key a file is tracked under, whatever its spelling (slashes, drive letter case).
+function findKey(all: Changes, path: string): string | undefined {
+  if (all[path]) return path
+
+  return Object.keys(all).find(k => sameFile(k, path))
+}
+
+function relTo(path: string, root: string): string | null {
+  return under(path.replace(/\\/g, '/'), root)
+}
+
+// A file of the repository as the editor spells it: backslashes on Windows.
+function repoPath(root: string, rel: string): string {
+  const full = `${root.replace(/\\/g, '/')}/${rel}`
+
+  return /^[A-Za-z]:/.test(full) ? full.replace(/\//g, '\\') : full
+}
+
+// Whether `rel` is untracked: listed itself, or inside an untracked folder (`dir/`).
+function isUntracked(rel: string, untracked: readonly string[]): boolean {
+  const r = rel.toLowerCase()
+
+  return untracked.some(u => (u.endsWith('/') ? r.startsWith(u) : r === u))
 }
 
 export const register: Register = on => {
   // Which changed block a click on each file last went to; a click goes to the next.
   const cursor = new Map<string, number>()
 
+  // The git repository of the session's folder; null outside one, where the
+  // band lists Claude's own changes alone.
+  let repoRoot: string | null = null
+
+  // A row from git keeps counting against the commit and remembers where
+  // Claude started, for the band's Undo; any other file is tracked from
+  // Claude's first change, and listed only where git status would list it.
+  const record = (
+    latest: Changes,
+    path: string,
+    snap: Snapshot,
+    after: string | undefined,
+    patch: Patch,
+  ): Changes => {
+    const key = findKey(latest, path) ?? path
+    const cur = latest[key]
+    if (cur?.gitRoot) {
+      const counts =
+        cur.baseline !== null && after !== undefined ? countDiff(decodeBase64(cur.baseline), after) : null
+      const claude = cur.claude ?? { baseline: snap.baseline, isNew: snap.isNew }
+
+      return { ...latest, [key]: { ...cur, ...(counts ?? {}), claude } }
+    }
+    const change = computeChange(cur, snap, after, patch)
+    if (repoRoot === null) return applyChange(latest, key, change)
+    const shown = change.isNew && relTo(path, repoRoot) !== null
+
+    return applyChange(latest, key, { ...change, shown })
+  }
+
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
     const path = e.file_path
     let snap: Snapshot = { baseline: null, isNew: false }
-    let all: Changes = {}
     try {
-      all = (await $.state.get(changes)).value ?? {}
-      if (!all[path]) {
+      const all = (await $.state.get(changes)).value ?? {}
+      const prev = all[findKey(all, path) ?? path]
+      if (!prev || (prev.gitRoot && !prev.claude)) {
         try {
           snap = { baseline: (await $.fs.read(path, { as: 'bytes' })).base64, isNew: false }
         } catch {
@@ -369,9 +438,8 @@ export const register: Register = on => {
       } catch {
         after = undefined
       }
-      const change = computeChange(all[path], snap, after, ran.result.structuredPatch)
       const latest = (await $.state.get(changes)).value ?? {}
-      await $.state.set(changes, applyChange(latest, path, change))
+      await $.state.set(changes, record(latest, path, snap, after, ran.result.structuredPatch))
     } catch {
       // Never let the tracker break the edit itself.
     }
@@ -382,10 +450,10 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const path = e.file_path
     let snap: Snapshot = { baseline: null, isNew: false }
-    let all: Changes = {}
     try {
-      all = (await $.state.get(changes)).value ?? {}
-      if (!all[path]) {
+      const all = (await $.state.get(changes)).value ?? {}
+      const prev = all[findKey(all, path) ?? path]
+      if (!prev || (prev.gitRoot && !prev.claude)) {
         try {
           snap = { baseline: (await $.fs.read(path, { as: 'bytes' })).base64, isNew: false }
         } catch {
@@ -406,9 +474,8 @@ export const register: Register = on => {
       } catch {
         after = ran.result.content
       }
-      const change = computeChange(all[path], snap, after, ran.result.structuredPatch)
       const latest = (await $.state.get(changes)).value ?? {}
-      await $.state.set(changes, applyChange(latest, path, change))
+      await $.state.set(changes, record(latest, path, snap, after, ran.result.structuredPatch))
     } catch {
       // Never let the tracker break the write itself.
     }
@@ -425,6 +492,19 @@ export const register: Register = on => {
     const started = await next(e)
 
     try {
+      // Git's answer, or null where it fails or is cut short.
+      const git = async (args: string[]): Promise<string | null> => {
+        try {
+          const r = await $.process.run(['git', ...args])
+
+          return r.exitCode === 0 && !r.isStdoutTruncated ? r.stdout : null
+        } catch {
+          return null
+        }
+      }
+      const top = (await git(['-C', await $.session.cwd(), 'rev-parse', '--show-toplevel']))?.trim()
+      repoRoot = top ? top : null
+
       const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
       if (!home) return started
       const id = await $.session.id()
@@ -453,6 +533,7 @@ export const register: Register = on => {
           if (Object.keys(restored).length > 0) {
             await $.state.set(changes, restored, { ifVersion: held.version })
           }
+          if (band.kept && Object.keys(band.kept).length > 0) await $.state.set(keptGit, band.kept)
         }
       } catch {
         // A band that cannot be read back starts empty.
@@ -476,9 +557,93 @@ export const register: Register = on => {
         // Cleanup is retried at the next session start.
       }
 
-      const seen = new Map<string, { orig?: number; file?: number }>()
+      // The repository's git status as band rows: each modified (or deleted)
+      // tracked file against the last commit, and Claude's own new files only
+      // while git lists them as untracked. A commit rebuilds the rows.
+      let lastHead: string | undefined
+      const scanGit = async (input: Changes, kept: Kept): Promise<{ all: Changes; kept: Kept } | null> => {
+        const root = repoRoot
+        if (root === null) return null
+        const head = (await git(['-C', root, 'rev-parse', 'HEAD']))?.trim()
+        const listed = await git(['-C', root, 'diff', 'HEAD', '--name-only', '--no-renames', '-z', '--diff-filter=MD'])
+        const others = await git(['-C', root, 'ls-files', '--others', '--exclude-standard', '--directory', '-z'])
+        if (!head || listed === null || others === null) return null
+
+        const all: Changes = { ...input }
+        let keptNow: Kept = { ...kept }
+        if (lastHead !== undefined && head !== lastHead) {
+          for (const [p, c] of Object.entries(all)) {
+            if (!c.gitRoot) continue
+            delete all[p]
+            if (c.claude) {
+              all[p] = { added: c.added, removed: c.removed, baseline: c.claude.baseline, isNew: c.claude.isNew, shown: false }
+            }
+          }
+          keptNow = {}
+        }
+        lastHead = head
+
+        const modified = listed.split('\0').filter(Boolean)
+        const isModified = new Set(modified.map(r => r.toLowerCase()))
+        const untracked = others.split('\0').filter(Boolean).map(r => r.toLowerCase())
+
+        // Rows git no longer lists were committed or put back.
+        for (const [p, c] of Object.entries(all)) {
+          if (!c.gitRoot) continue
+          const rel = relTo(p, root)
+          if (rel === null || !isModified.has(rel.toLowerCase())) delete all[p]
+        }
+        for (const k of Object.keys(keptNow)) {
+          const rel = relTo(k, root)
+          if (rel === null || !isModified.has(rel.toLowerCase())) delete keptNow[k]
+        }
+
+        for (const rel of modified) {
+          const key = findKey(all, repoPath(root, rel))
+          const existing = key === undefined ? undefined : all[key]
+          if (existing?.gitRoot) continue
+          const p = key ?? repoPath(root, rel)
+          const fileM = (await $.fs.exists(p)) ? (await $.fs.stat(p)).mtimeMs : -1
+          const keptKey = Object.keys(keptNow).find(k => sameFile(k, p))
+          if (keptKey !== undefined) {
+            if (!existing && keptNow[keptKey] === fileM) continue
+            delete keptNow[keptKey]
+          }
+          const atHead = await git(['-C', root, 'show', `HEAD:${rel}`])
+          if (atHead === null || atHead.includes('\0')) continue
+          let now = ''
+          try {
+            now = fileM < 0 ? '' : await $.fs.read(p)
+          } catch {
+            continue
+          }
+          const counts = countDiff(atHead, now)
+          if (!counts || (counts.added === 0 && counts.removed === 0)) continue
+          all[p] = {
+            added: counts.added,
+            removed: counts.removed,
+            baseline: toBase64(atHead),
+            isNew: false,
+            gitRoot: root,
+            ...(existing ? { claude: { baseline: existing.baseline, isNew: existing.isNew } } : {}),
+          }
+        }
+
+        // Claude's own files show as git status would: new and not ignored.
+        for (const [p, c] of Object.entries(all)) {
+          if (c.gitRoot) continue
+          const rel = relTo(p, root)
+          const shown = rel !== null && c.isNew && isUntracked(rel, untracked)
+          if (c.shown !== shown) all[p] = { ...c, shown }
+        }
+
+        return { all, kept: keptNow }
+      }
+
+      const seen = new Map<string, { orig?: number; file?: number; base?: string }>()
       let lastManifest = ''
       let lastBand = ''
+      let ticks = 0
       let busy = false
 
       $.clock.every(SYNC_MS, () => {
@@ -487,9 +652,12 @@ export const register: Register = on => {
         void (async () => {
           try {
             const held = await $.state.get(changes)
+            const keptHeld = await $.state.get(keptGit)
             const all = held.value ?? {}
+            let kept: Kept = keptHeld.value ?? {}
             let result: Changes = all
             let changed = false
+            let keptChanged = false
             const wanted = new Set<string>()
 
             for (const [p, c] of Object.entries(all)) {
@@ -497,18 +665,27 @@ export const register: Register = on => {
               seen.set(p, mark)
               let baseline = c.baseline
 
-              if (baseline !== null) {
+              // The editor extension reads the .orig of each listed file.
+              if (baseline !== null && c.shown !== false) {
                 const origPath = `${dir}/${origName(p)}`
                 wanted.add(origName(p))
                 const origStat = (await $.fs.exists(origPath)) ? await $.fs.stat(origPath) : null
-                if (!origStat) {
+                if (!origStat || (mark.base !== undefined && mark.base !== baseline && origStat.mtimeMs === mark.orig)) {
                   await $.fs.write(origPath, { base64: baseline })
                   mark.orig = (await $.fs.stat(origPath)).mtimeMs
+                  mark.base = baseline
                 } else if (origStat.mtimeMs !== mark.orig) {
                   // Changed by the extension (a kept hunk), or first sight after a reload.
                   baseline = (await $.fs.read(origPath, { as: 'bytes' })).base64
                   mark.orig = origStat.mtimeMs
+                  mark.base = baseline
                 }
+              }
+              // Where Claude started on a row from git, for the band's Undo after a resume.
+              if (c.claude && c.claude.baseline !== null) {
+                const claudePath = `${dir}/c${origName(p)}`
+                wanted.add(`c${origName(p)}`)
+                if (!(await $.fs.exists(claudePath))) await $.fs.write(claudePath, { base64: c.claude.baseline })
               }
 
               const fileM = (await $.fs.exists(p)) ? (await $.fs.stat(p)).mtimeMs : -1
@@ -534,14 +711,35 @@ export const register: Register = on => {
               ) {
                 result = applyChange(result, p, updated)
                 changed = true
+                // Every hunk kept in the editor: the file stays off the band until it changes again.
+                if (c.gitRoot && !(p in result)) {
+                  kept = { ...kept, [p]: fileM }
+                  keptChanged = true
+                }
+              }
+            }
+
+            if (ticks++ % GIT_EVERY === 0) {
+              const scanned = await scanGit(result, kept)
+              if (scanned) {
+                if (JSON.stringify(scanned.all) !== JSON.stringify(result)) {
+                  result = scanned.all
+                  changed = true
+                }
+                if (JSON.stringify(scanned.kept) !== JSON.stringify(kept)) {
+                  kept = scanned.kept
+                  keptChanged = true
+                }
               }
             }
 
             if (changed) await $.state.set(changes, result, { ifVersion: held.version })
+            if (keptChanged) await $.state.set(keptGit, kept, { ifVersion: keptHeld.version })
 
-            // Manifest and .orig files follow what is tracked.
+            // Manifest and .orig files follow what the band lists.
             const files: Record<string, { orig: string | null; isNew: boolean }> = {}
             for (const [p, c] of Object.entries(result)) {
+              if (c.shown === false) continue
               files[p] = { orig: c.baseline === null ? null : origName(p), isNew: c.isNew }
             }
             const body = JSON.stringify(files)
@@ -556,17 +754,25 @@ export const register: Register = on => {
               }
               lastManifest = body
             }
+
+            // band.json keeps Claude's own changes for a resume; rows from git are read again.
             const band: BandFile['files'] = {}
             for (const [p, c] of Object.entries(result)) {
-              band[p] = { orig: files[p]?.orig ?? null, isNew: c.isNew, added: c.added, removed: c.removed }
+              if (c.gitRoot) {
+                if (!c.claude) continue
+                const orig = c.claude.baseline === null ? null : `c${origName(p)}`
+                band[p] = { orig, isNew: c.claude.isNew, added: c.added, removed: c.removed }
+              } else if (c.shown !== false) {
+                band[p] = { orig: c.baseline === null ? null : origName(p), isNew: c.isNew, added: c.added, removed: c.removed }
+              }
             }
-            const bandBody = JSON.stringify(band)
+            const bandBody = JSON.stringify({ band, kept })
             if (bandBody !== lastBand) {
-              if (Object.keys(band).length === 0) {
+              if (Object.keys(band).length === 0 && Object.keys(kept).length === 0) {
                 if (await $.fs.exists(`${dir}/${BAND_FILE}`)) await $.fs.remove(`${dir}/${BAND_FILE}`)
               } else {
-                const kept: BandFile = { version: 1, files: band }
-                await $.fs.write(`${dir}/${BAND_FILE}`, JSON.stringify(kept, null, 2))
+                const keptFile: BandFile = { version: 1, files: band, kept }
+                await $.fs.write(`${dir}/${BAND_FILE}`, JSON.stringify(keptFile, null, 2))
               }
               lastBand = bandBody
             }
@@ -612,8 +818,10 @@ export const register: Register = on => {
     if (e.props.hasSurvey) return next(e)
 
     const { value: all = {} } = await $.state.get(changes)
-    const entries = Object.entries(all)
+    const entries = Object.entries(all).filter(([, c]) => c.shown !== false)
     if (entries.length === 0) return next(e)
+    // The header's Undo takes back Claude's own changes, never the person's.
+    const byClaude = entries.filter(([, c]) => !c.gitRoot || c.claude).map(([p]) => p)
 
     const { value: open = true } = await $.state.get(isOpen)
     const cwd = await $.session.cwd()
@@ -635,14 +843,29 @@ export const register: Register = on => {
       removed += c.removed
     }
 
+    // A kept row from git stays off the band until the file changes again.
     const keep = async (paths: readonly string[]) => {
       const { value: cur = {} } = await $.state.get(changes)
+      const { value: keptNow = {} } = await $.state.get(keptGit)
       const left = { ...cur }
-      for (const p of paths) delete left[p]
+      const kept = { ...keptNow }
+      for (const p of paths) {
+        if (cur[p]?.gitRoot) {
+          try {
+            kept[p] = (await $.fs.exists(p)) ? (await $.fs.stat(p)).mtimeMs : -1
+          } catch {
+            kept[p] = -1
+          }
+        }
+        delete left[p]
+      }
+      await $.state.set(keptGit, kept)
       await $.state.set(changes, left)
     }
 
-    const undo = async (paths: readonly string[]) => {
+    // `onlyClaude`: the header's Undo, which puts back where Claude started; a
+    // row's own Undo puts a row from git back to the last commit.
+    const undo = async (paths: readonly string[], onlyClaude: boolean) => {
       const { value: cur = {} } = await $.state.get(changes)
       const left = { ...cur }
       const failed: string[] = []
@@ -650,7 +873,30 @@ export const register: Register = on => {
         const c = cur[p]
         if (!c) continue
         try {
-          if (c.isNew) {
+          if (c.gitRoot && onlyClaude) {
+            if (!c.claude) continue
+            if (c.claude.isNew) {
+              if (await $.fs.exists(p)) await $.fs.remove(p)
+            } else if (c.claude.baseline !== null) {
+              await $.fs.write(p, { base64: c.claude.baseline })
+            } else {
+              failed.push(p)
+              continue
+            }
+            left[p] = { added: c.added, removed: c.removed, baseline: c.baseline, isNew: c.isNew, gitRoot: c.gitRoot }
+            continue
+          }
+          if (c.gitRoot) {
+            const rel = relTo(p, c.gitRoot)
+            const r =
+              rel === null
+                ? null
+                : await $.process.run(['git', '-C', c.gitRoot, 'restore', '--source=HEAD', '--staged', '--worktree', '--', rel])
+            if (!r || r.exitCode !== 0) {
+              failed.push(p)
+              continue
+            }
+          } else if (c.isNew) {
             if (await $.fs.exists(p)) await $.fs.remove(p)
           } else if (c.baseline !== null) {
             await $.fs.write(p, { base64: c.baseline })
@@ -753,14 +999,16 @@ export const register: Register = on => {
           <Text color="error">-{removed}</Text>
           <Box flexGrow={1} />
           <Button key="keep-all" variant="primary" hotkey="k" label="Keep" onPress={() => keep(paths)} />
-          <Button
-            key="undo-all"
-            variant="secondary"
-            dimColor
-            hotkey="u"
-            label="Undo"
-            onPress={() => undo(paths)}
-          />
+          {byClaude.length > 0 ? (
+            <Button
+              key="undo-all"
+              variant="secondary"
+              dimColor
+              hotkey="u"
+              label="Undo"
+              onPress={() => undo(byClaude, true)}
+            />
+          ) : null}
           <Button
             key="diff-all"
             plain
@@ -817,8 +1065,8 @@ export const register: Register = on => {
                     hover={revealOnHover ? { display: 'flex' } : undefined}
                   >
                     <Button key={`keep:${p}`} plain dimColor label="✓" onPress={() => keep([p])} />
-                    {c.baseline !== null ? (
-                      <Button key={`undo:${p}`} plain dimColor label="↺" onPress={() => undo([p])} />
+                    {c.baseline !== null || c.gitRoot ? (
+                      <Button key={`undo:${p}`} plain dimColor label="↺" onPress={() => undo([p], false)} />
                     ) : null}
                     <Button key={`diff:${p}`} plain dimColor label="⧉" onPress={() => openDiff(p, c)} />
                   </Box>

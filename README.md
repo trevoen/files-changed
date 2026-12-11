@@ -1,15 +1,22 @@
 # files-changed
 
-Mostra no chat do Claude Code, acima do prompt, a lista de arquivos que o Claude alterou na
-conversa, com linhas adicionadas e removidas, no estilo do painel do Copilot no VS Code.
+Mostra no chat do Claude Code, acima do prompt, os arquivos alterados no repositório, com
+linhas adicionadas e removidas, no estilo do painel do Copilot no VS Code.
 
-- **Keep** aceita as mudanças, **Undo** volta os arquivos ao original. Os dois existem para
-  todos os arquivos de uma vez e para cada arquivo (✓ e ↺ ao passar o mouse na linha).
+- Num repositório git, a lista é a do `git status`: cada arquivo modificado ou apagado,
+  comparado com o último commit, venha a mudança do Claude, de um comando no terminal ou de
+  você. Arquivos novos entram quando o Claude os cria e o git não os ignora. Arquivos fora
+  do repositório (a memória do Claude, por exemplo) não aparecem.
+- Fora de um repositório git, a lista mostra o que o Claude alterou na conversa com as
+  ferramentas Edit e Write.
+- **Keep** tira o arquivo da lista até ele mudar de novo. O **↺** de cada linha volta o
+  arquivo ao último commit (como `git restore`), ou ao original quando o arquivo não vem do
+  git. O **Undo** do topo desfaz só o que o Claude fez na conversa e mantém as suas
+  mudanças.
 - Clicar no nome do arquivo leva à mudança; cliques seguidos passam para a próxima.
 - A lista volta quando você retoma a conversa, mesmo depois de fechar o VS Code.
 
-Rastreia só as ferramentas Edit e Write do Claude. Edições feitas por comandos no terminal
-não entram. Testado no Windows com a extensão Claude Code 2.1.339 do VS Code.
+Testado no Windows com a extensão Claude Code 2.1.339 do VS Code.
 
 ## Instalação
 
